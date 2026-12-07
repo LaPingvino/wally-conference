@@ -111,12 +111,13 @@ func (svc *Service) HandleJoin(w http.ResponseWriter, r *http.Request) {
 
 	var jwtToken, livekitURL, lkRoom string
 	var tokenMeta TokenMeta
+	var remoteSfus []RemoteSfuToken
 	lkIdent := LiveKitIdentity(svc.BotUserID, deviceID)
 
 	if body.BreakoutID != "" {
-		// Guest is joining a breakout room — use breakout's LK alias
+		// Guest is joining a breakout room — use breakout's LK alias (isolated on local SFU).
 		breakout, brErr := GetBreakout(svc.DB, body.BreakoutID)
-		if brErr != nil || breakout == nil {
+		if brErr != nil || breakout == nil || breakout.MatrixRoomID != body.RoomID {
 			SetCORS(w, r, allowedOrigins)
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "Breakout not found"})
 			return
@@ -141,7 +142,7 @@ func (svc *Service) HandleJoin(w http.ResponseWriter, r *http.Request) {
 		}
 		tokenMeta = TokenMeta{FocusSource: "breakout", ActiveMembers: 0}
 	} else {
-		// Normal join — resolve active focus
+		// Normal join — own SFU for publishing (multi_sfu) + remote SFUs for subscribe.
 		var err error
 		jwtToken, livekitURL, lkRoom, tokenMeta, err = svc.GetGuestToken(
 			ctx, body.RoomID, roomID, deviceID, sessionID, displayName, ttlSeconds,
@@ -152,6 +153,12 @@ func (svc *Service) HandleJoin(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Failed to create JWT"})
 			return
 		}
+		if svc.Config.RequireActiveCall && tokenMeta.ActiveMembers == 0 {
+			SetCORS(w, r, allowedOrigins)
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "No active call in this room"})
+			return
+		}
+		remoteSfus = svc.FetchRemoteSfuTokens(ctx, body.RoomID, roomID, deviceID)
 	}
 
 	// Compute expiry timestamp
@@ -178,15 +185,19 @@ func (svc *Service) HandleJoin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Send call.member state event
-	if err := SendCallMember(
-		ctx, svc.Client, roomID, stateKey,
-		deviceID, sessionID,
-		svc.Config.LiveKitServiceURL, body.RoomID, expiresMS,
-		displayName,
-	); err != nil {
-		logf("join", "Failed to send call.member event: %v", err)
-		// Still return the JWT so the guest can connect to LiveKit
+	// Send call.member state event only for the main room call (breakout guests
+	// are isolated to the breakout LiveKit room and must not appear as main-call
+	// members — consistent with moveToBreakout clearing main call.member).
+	if body.BreakoutID == "" {
+		if err := SendCallMember(
+			ctx, svc.Client, roomID, stateKey,
+			deviceID, sessionID,
+			svc.Config.LiveKitServiceURL, body.RoomID, expiresMS,
+			displayName,
+		); err != nil {
+			logf("join", "Failed to send call.member event: %v", err)
+			// Still return the JWT so the guest can connect to LiveKit
+		}
 	}
 
 	// Build EC URL
@@ -210,7 +221,7 @@ func (svc *Service) HandleJoin(w http.ResponseWriter, r *http.Request) {
 	ecURL := fmt.Sprintf("%s?%s", svc.Config.ECBaseURL, ecParams.Encode())
 
 	SetCORS(w, r, allowedOrigins)
-	writeJSON(w, http.StatusOK, map[string]interface{}{
+	respPayload := map[string]interface{}{
 		"jwt":          jwtToken,
 		"livekit_url":  livekitURL,
 		"livekit_room": lkRoom,
@@ -219,20 +230,25 @@ func (svc *Service) HandleJoin(w http.ResponseWriter, r *http.Request) {
 		"expires_at":   expiresAt,
 		// Debug info
 		"debug": map[string]interface{}{
-			"matrix_room_id":      body.RoomID,
-			"lk_room_alias":       lkRoom,
-			"lk_identity":         lkIdent,
-			"device_id":           deviceID,
-			"state_key":           stateKey,
-			"lk_service_url":      svc.Config.LiveKitServiceURL,
-			"alias_input":         marshalStrings(body.RoomID, "m.call#ROOM"),
-			"focus_source":        tokenMeta.FocusSource,
-			"alias_mode":          svc.Config.LiveKitRoomAliasMode,
-			"alias_hash":          LiveKitRoomAlias(body.RoomID),
-			"alias_raw":           body.RoomID,
-			"call_members_count":  tokenMeta.ActiveMembers,
+			"matrix_room_id":     body.RoomID,
+			"lk_room_alias":      lkRoom,
+			"lk_identity":        lkIdent,
+			"device_id":          deviceID,
+			"state_key":          stateKey,
+			"lk_service_url":     svc.Config.LiveKitServiceURL,
+			"alias_input":        marshalStrings(body.RoomID, "m.call#ROOM"),
+			"focus_source":       tokenMeta.FocusSource,
+			"alias_mode":         svc.Config.LiveKitRoomAliasMode,
+			"alias_hash":         LiveKitRoomAlias(body.RoomID),
+			"alias_raw":          body.RoomID,
+			"call_members_count": tokenMeta.ActiveMembers,
+			"remote_sfus_count":  len(remoteSfus),
 		},
-	})
+	}
+	if len(remoteSfus) > 0 {
+		respPayload["remote_sfus"] = remoteSfus
+	}
+	writeJSON(w, http.StatusOK, respPayload)
 }
 
 // HandleCORSPreflight handles OPTIONS requests for CORS preflight.

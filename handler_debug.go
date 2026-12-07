@@ -13,7 +13,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
-	"maunium.net/go/mautrix/event"
 	"maunium.net/go/mautrix/id"
 )
 
@@ -57,8 +56,7 @@ func (svc *Service) HandleDebug(w http.ResponseWriter, r *http.Request) {
 	if stateErr != nil {
 		result["call_member_error"] = fmt.Sprintf("fetch room state: %v", stateErr)
 	} else {
-		callMemberType := event.Type{Type: "org.matrix.msc3401.call.member", Class: event.StateEventType}
-		memberEvents := stateMap[callMemberType]
+		memberEvents := collectCallMemberEvents(stateMap)
 		now := time.Now().UnixMilli()
 
 		var memberList []map[string]interface{}
@@ -316,25 +314,14 @@ func (svc *Service) HandleJoinTrace(w http.ResponseWriter, r *http.Request) {
 	// Compute what call.member content would be
 	ttlSeconds := svc.Config.GuestTokenTTL
 	expiresMS := ttlSeconds * 1000
-	callMemberContent := map[string]interface{}{
-		"application": "m.call",
-		"call_id":     "",
-		"scope":       "m.room",
-		"device_id":   fakeDeviceID,
-		"expires":     expiresMS,
-		"created_ts":  time.Now().UnixMilli(),
-		"focus_active": map[string]interface{}{
-			"type":            "livekit",
-			"focus_selection": "oldest_membership",
-		},
-		"foci_preferred": []map[string]interface{}{
-			{
-				"type":               "livekit",
-				"livekit_alias":      roomID,
-				"livekit_service_url": svc.Config.LiveKitServiceURL,
-			},
-		},
-	}
+	callMemberContent := BuildCallMemberContent(
+		fakeDeviceID,
+		svc.Config.LiveKitServiceURL,
+		roomID,
+		expiresMS,
+		"(guest name)",
+		time.Now().UnixMilli(),
+	)
 	result["would_send_call_member"] = callMemberContent
 
 	// Compute EC URL
@@ -343,11 +330,9 @@ func (svc *Service) HandleJoinTrace(w http.ResponseWriter, r *http.Request) {
 		parentURL = "https://localhost"
 	}
 
-	// Determine livekit URL based on focus
+	// Under multi_sfu guests always publish on the bot's own LiveKit server;
+	// federated remote SFUs (if any) are subscribed separately.
 	livekitURL := svc.Config.LiveKitURL
-	if selectedURL, ok := focusTrace["selected_service_url"].(string); ok && selectedURL != svc.Config.LiveKitServiceURL {
-		livekitURL = "(would be fetched from remote: " + selectedURL + ")"
-	}
 
 	ecParams := url.Values{
 		"embed":              {"true"},

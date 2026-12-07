@@ -13,6 +13,41 @@ import (
 // callMemberEventType is the Matrix event type for call membership (MSC3401/MSC4143).
 var callMemberEventType = event.Type{Type: "org.matrix.msc3401.call.member", Class: event.StateEventType}
 
+// rtcMemberEventType is the MSC4143 MatrixRTC membership state event type.
+var rtcMemberEventType = event.Type{Type: "m.rtc.member", Class: event.StateEventType}
+
+// BuildCallMemberContent constructs a call.member state event payload for a guest.
+// Uses focus_selection "multi_sfu" to match Element Call v0.25+ and Wally.
+func BuildCallMemberContent(
+	deviceID string,
+	lkServiceURL string,
+	lkAlias string,
+	expiresMS int,
+	displayName string,
+	nowMS int64,
+) map[string]interface{} {
+	return map[string]interface{}{
+		"application":  "m.call",
+		"call_id":      "",
+		"scope":        "m.room",
+		"device_id":    deviceID,
+		"expires":      expiresMS,
+		"created_ts":   nowMS,
+		"display_name": displayName,
+		"focus_active": map[string]interface{}{
+			"type":            "livekit",
+			"focus_selection": "multi_sfu",
+		},
+		"foci_preferred": []map[string]interface{}{
+			{
+				"type":                "livekit",
+				"livekit_alias":       lkAlias,
+				"livekit_service_url": lkServiceURL,
+			},
+		},
+	}
+}
+
 // SendCallMember sends a call.member state event into a Matrix room.
 //
 // The bot sends these events as itself, using a per-guest state key
@@ -30,26 +65,7 @@ func SendCallMember(
 	expiresMS int,
 	displayName string,
 ) error {
-	content := map[string]interface{}{
-		"application":  "m.call",
-		"call_id":      "",
-		"scope":        "m.room",
-		"device_id":    deviceID,
-		"expires":      expiresMS,
-		"created_ts":   time.Now().UnixMilli(),
-		"display_name": displayName,
-		"focus_active": map[string]interface{}{
-			"type":            "livekit",
-			"focus_selection": "oldest_membership",
-		},
-		"foci_preferred": []map[string]interface{}{
-			{
-				"type":               "livekit",
-				"livekit_alias":      lkAlias,
-				"livekit_service_url": lkServiceURL,
-			},
-		},
-	}
+	content := BuildCallMemberContent(deviceID, lkServiceURL, lkAlias, expiresMS, displayName, time.Now().UnixMilli())
 
 	_, err := client.SendStateEvent(ctx, roomID, callMemberEventType, stateKey, content)
 	if err != nil {

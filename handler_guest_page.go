@@ -1,11 +1,24 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"html"
 	"net/http"
 	"net/url"
+	"strings"
 )
+
+// marshalJSString safely encodes a string literal for inline <script>, escaping
+// HTML-significant characters (<, >, &) so "</script>" can never break out.
+func marshalJSString(s string) string {
+	b, _ := json.Marshal(s)
+	out := string(b)
+	out = strings.ReplaceAll(out, "<", `\u003c`)
+	out = strings.ReplaceAll(out, ">", `\u003e`)
+	out = strings.ReplaceAll(out, "&", `\u0026`)
+	return out
+}
 
 const guestPageTemplate = `<!DOCTYPE html>
 <html lang="en">
@@ -324,7 +337,7 @@ const guestPageTemplate = `<!DOCTYPE html>
     if (localStorage.getItem('wally-theme') === 'auto') setTheme('auto');
   });
 
-  const roomId = %q;
+  const roomId = %s;
   const breakoutId = new URLSearchParams(window.location.search).get('breakout') || '';
   if (breakoutId) {
     var lbl = document.getElementById('breakoutLabel');
@@ -347,6 +360,7 @@ const guestPageTemplate = `<!DOCTYPE html>
 
   const LK = window.LivekitClient;
   let room = null;
+  let remoteRooms = [];
   let micEnabled = true;
   let camEnabled = true;
   let screenEnabled = false;
@@ -566,7 +580,7 @@ const guestPageTemplate = `<!DOCTYPE html>
       const data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Join failed');
       guestSessionId = data.session_id;
-      await startCall(data.livekit_url, data.jwt, displayName, hasAudio, hasVideo);
+      await startCall(data.livekit_url, data.jwt, displayName, hasAudio, hasVideo, data.remote_sfus || []);
     } catch (err) {
       showStatus(err.message, true);
       btn.disabled = false;
@@ -574,7 +588,56 @@ const guestPageTemplate = `<!DOCTYPE html>
     }
   });
 
-  async function startCall(livekitUrl, jwt, displayName, hasAudio, hasVideo) {
+  function disconnectRemoteRooms() {
+    remoteRooms.forEach(function(r) {
+      try { r.disconnect(); } catch (e) {}
+    });
+    remoteRooms = [];
+  }
+
+  function connectRemoteSfus(remoteSfus) {
+    disconnectRemoteRooms();
+    if (!Array.isArray(remoteSfus) || remoteSfus.length === 0) return;
+    remoteSfus.forEach(function(sfu) {
+      if (!sfu || !sfu.url || !sfu.jwt) return;
+      var rr = new LK.Room({ adaptiveStream: true, dynacast: true });
+      remoteRooms.push(rr);
+      rr.on(LK.RoomEvent.TrackSubscribed, function(track, publication, participant) {
+        dbgLog('RemoteSFU TrackSubscribed: ' + (participant.name||participant.identity) + ' ' + track.source + ':' + track.kind);
+        attachTrackToTile(track, participant);
+      });
+      rr.on(LK.RoomEvent.TrackUnsubscribed, function(track, publication, participant) {
+        detachTrack(track, participant);
+      });
+      rr.on(LK.RoomEvent.ParticipantConnected, function(participant) {
+        ensureTile(participant);
+        updateTileMicState(participant);
+      });
+      rr.on(LK.RoomEvent.ParticipantDisconnected, function(participant) {
+        removeTile(participant);
+      });
+      rr.on(LK.RoomEvent.TrackMuted, function(publication, participant) {
+        updateTileMicState(participant);
+      });
+      rr.on(LK.RoomEvent.TrackUnmuted, function(publication, participant) {
+        updateTileMicState(participant);
+      });
+      rr.connect(sfu.url, sfu.jwt).then(function() {
+        dbgLog('Connected to remote SFU: ' + (sfu.service_url || sfu.url));
+        rr.remoteParticipants.forEach(function(participant) {
+          ensureTile(participant);
+          participant.trackPublications.forEach(function(pub) {
+            if (pub.track && pub.isSubscribed) attachTrackToTile(pub.track, participant);
+          });
+        });
+      }).catch(function(err) {
+        dbgLog('Remote SFU connect failed (' + (sfu.service_url || sfu.url) + '): ' + err.message);
+      });
+    });
+  }
+
+  async function startCall(livekitUrl, jwt, displayName, hasAudio, hasVideo, remoteSfus) {
+    disconnectRemoteRooms();
     // Hide join card, show call view
     document.getElementById('joinCard').style.display = 'none';
     callView.classList.add('active');
@@ -679,6 +742,11 @@ const guestPageTemplate = `<!DOCTYPE html>
         }
       });
     });
+
+    // Subscribe to federated members' remote SFUs (multi_sfu) in main calls
+    if (!currentBreakoutId && Array.isArray(remoteSfus) && remoteSfus.length > 0) {
+      connectRemoteSfus(remoteSfus);
+    }
   }
 
   // ── Controls ──
@@ -718,6 +786,7 @@ const guestPageTemplate = `<!DOCTYPE html>
   });
 
   function leaveCall() {
+    disconnectRemoteRooms();
     if (room) {
       room.disconnect();
       room = null;
@@ -796,12 +865,13 @@ const guestPageTemplate = `<!DOCTYPE html>
       var data = await resp.json();
       if (!resp.ok) throw new Error(data.error || 'Move failed');
       // Disconnect from current room and reconnect to breakout
+      disconnectRemoteRooms();
       intentionalDisconnect = true;
       if (room) { room.disconnect(); room = null; }
       intentionalDisconnect = false;
       currentBreakoutId = targetBreakoutId;
       var wasAudio = micEnabled, wasVideo = camEnabled;
-      await startCall(data.livekit_url, data.jwt, displayName, wasAudio, wasVideo);
+      await startCall(data.livekit_url, data.jwt, displayName, wasAudio, wasVideo, []);
       breakoutPanel.style.display = 'none';
     } catch (err) {
       alert('Failed to move: ' + err.message);
@@ -821,11 +891,12 @@ const guestPageTemplate = `<!DOCTYPE html>
       if (!resp.ok) throw new Error(data.error || 'Rejoin failed');
       guestSessionId = data.session_id;
       currentBreakoutId = null;
+      disconnectRemoteRooms();
       intentionalDisconnect = true;
       if (room) { room.disconnect(); room = null; }
       intentionalDisconnect = false;
       var wasAudio = micEnabled, wasVideo = camEnabled;
-      await startCall(data.livekit_url, data.jwt, displayName, wasAudio, wasVideo);
+      await startCall(data.livekit_url, data.jwt, displayName, wasAudio, wasVideo, data.remote_sfus || []);
       breakoutPanel.style.display = 'none';
     } catch (err) {
       alert('Failed to return: ' + err.message);
@@ -1002,5 +1073,5 @@ func (svc *Service) HandleGuestPage(w http.ResponseWriter, r *http.Request) {
 		roomID = rawRoomID
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprintf(w, guestPageTemplate, html.EscapeString(roomID), roomID)
+	fmt.Fprintf(w, guestPageTemplate, html.EscapeString(roomID), marshalJSString(roomID))
 }
